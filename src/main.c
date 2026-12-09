@@ -46,6 +46,9 @@ int main(void)
 			FRAME_POOL_COUNT, (unsigned)sizeof(struct bridge_frame),
 			(unsigned)(2 * FRAME_POOL_COUNT * sizeof(struct bridge_frame)));
 
+	/* Before SPI: may hold the bridge with RDY low, see vdd.c. */
+	vdd_check();
+
 	/* SPI first: it configures the handshake GPIOs its thread waits for. */
 	err = spi_bridge_init();
 	if (err)

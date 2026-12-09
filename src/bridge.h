@@ -97,6 +97,9 @@ int spi_bridge_init(void);
 void spi_bridge_tx_notify(void); /* a frame is waiting: ask the Teensy for clocks */
 void spi_bridge_log_stats(void);
 
+/* vdd.c */
+void vdd_check(void); /* startup check, before spi_bridge_init() */
+
 /* dect.c */
 int dect_init(void);
 void dect_log_stats(void);

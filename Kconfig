@@ -53,6 +53,19 @@ config TX_POWER
 	   Transmission power index.
 	   See table 6.2.1-3 of ETSI TS 103 636-4 v1.5.1.
 
+config BRIDGE_VDD_MIN_MV
+	int "Minimum VDD (I/O supply) in mV"
+	default 3000
+	help
+	  The Teensy uses 3.3 V logic, so the DK's board controller must set the
+	  nRF9161's VDD to 3.3 V (its default is 1.8 V). If the DK starts while the
+	  Teensy already drives the SPI lines (back-powering), VDD can end up
+	  wrong. vdd.c measures VDD with the SAADC at startup and compares it
+	  with this limit; below it, SPI and DECT are not started (RDY stays
+	  low) until VDD is back. Only a power cycle of the DK fixes a wrong
+	  VDD; a software reset of the nRF9161 does not reach the board
+	  controller.
+
 menu "Zephyr Kernel"
 source "Kconfig.zephyr"
 endmenu

@@ -72,9 +72,15 @@
                 NRF_PSEL(SPIS_SCK,  0, 10)
                 NRF_PSEL(SPIS_MOSI, 0, 11)
                 NRF_PSEL(SPIS_MISO, 0, 12)
-                NRF_PSEL(SPIS_CSN,  0, 13)
             >;
             nordic,drive-mode = <NRF_DRIVE_H0H1>;
+        };
+        /* The Teensy drives CS open-drain (only pulls it low) so it cannot
+         * back-power this board while it is off. The idle-high level of CSN
+         * therefore comes from this internal pull-up (~13 kOhm). */
+        group2 {
+            psels = <NRF_PSEL(SPIS_CSN, 0, 13)>;
+            bias-pull-up;
         };
     };
 };
@@ -87,6 +93,14 @@ spi_slave: &spi2 {
     def-char = <0xFF>;
 };
 
+/* The DK enables spi3 (arduino_spi, SPIM) on the same pins: P0.11/12/13 as
+ * MOSI/MISO/SCK and P0.10 as its CS GPIO. Its driver applies its pinctrl after
+ * spi2 and overwrites the pin config of P0.10-13, including the CSN pull-up
+ * above, so CSN floats. Not used by this app. */
+&spi3 {
+    status = "disabled";
+};
+
 / {
     zephyr,user {
         /* Raw outputs for high-speed handshake */
@@ -94,5 +108,25 @@ spi_slave: &spi2 {
         spi-rdy-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
         pps-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
 	coex1-pps-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+
+        /* SAADC channel for the VDD (I/O supply) check in vdd.c */
+        io-channels = <&adc 0>;
+    };
+};
+
+/* VDD = VDD_GPIO on nRF91. The DK's board controller sets it to 3.3 V (1.8 V
+ * default); vdd.c checks that it really is 3.3 V before the SPI link starts.
+ * Gain 1/6 with the 0.6 V internal reference gives a 3.6 V full scale. */
+&adc {
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    channel@0 {
+        reg = <0>;
+        zephyr,gain = "ADC_GAIN_1_6";
+        zephyr,reference = "ADC_REF_INTERNAL";
+        zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+        zephyr,input-positive = <NRF_SAADC_VDD>;
+        zephyr,resolution = <12>;
     };
 };
