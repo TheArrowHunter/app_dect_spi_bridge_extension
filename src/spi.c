@@ -265,9 +265,18 @@ static void spi_slave_thread(void)
 
 		if (tx_frame != NULL)
 		{
-			atomic_inc(&sstats.tx_frames);
-			atomic_add(&sstats.tx_bytes,
-					   tx_total - SPI_TX_HDR_BYTES);
+			/* 1PPS-Sync-Pakete (Slave-Keepalive, ohne Ethernet-Payload, siehe
+			 * deliver_rx() in dect.c) zählen nicht zur TX-Statistik.
+			 */
+			bool pps_sync = tx_frame->hdr.t_rx.eth_payload_len == 0 &&
+							tx_frame->hdr.t_rx.delay_budget_ns == PPS_SYNC_MAGIC;
+
+			if (!pps_sync)
+			{
+				atomic_inc(&sstats.tx_frames);
+				atomic_add(&sstats.tx_bytes,
+						   tx_total - SPI_TX_HDR_BYTES);
+			}
 			bridge_spi_tx_frame_free(tx_frame);
 			tx_frame = NULL;
 
