@@ -89,8 +89,8 @@ static void spi_xfer(const struct spi_buf_set *tx, const struct spi_buf_set *rx)
 	 * peripheral whose ISR never runs fails loudly instead of hanging.
 	 */
 	for (uint32_t spins = 0;
-		nrf_spis_semaphore_status_get(SPIS_REG) != NRF_SPIS_SEMSTAT_FREE;
-		spins++)
+		 nrf_spis_semaphore_status_get(SPIS_REG) == NRF_SPIS_SEMSTAT_CPU;
+		 spins++)
 	{
 		if (spins >= SPI_ARM_SEM_MAX_SPINS)
 		{

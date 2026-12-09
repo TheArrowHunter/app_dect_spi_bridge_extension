@@ -7,7 +7,7 @@
 This nRF Connect SDK project is the DECT NR+ radio node of a bidirectional Ethernet-to-SPI bridge. Each board takes Ethernet frames from its Teensy over SPI, sends them to the peer board over a fixed TDMA schedule on the DECT NR+ PHY, and hands frames received from the peer back to the Teensy. Both boards run the same image; only the role differs.
 
 * **SPI:** The nRF is the SPI slave and raises **REQ** when it has a frame for the Teensy. Each transfer is a length exchange followed by a data exchange, each gated by **RDY**. The frame format is in [src/protocol.h](src/protocol.h).
-* **Payload:** One Ethernet frame is sent per burst, so the payload is limited to the transport block minus the 30-byte header: 377 bytes at `CONFIG_MCS=4` and 5 subslots. Larger frames are dropped and counted as `oversize`.
+* **Payload:** One Ethernet frame is sent per burst, so the payload is limited to the transport block minus the 34-byte header (`APP_BYTES`): 373 bytes at `CONFIG_MCS=4` and 5 subslots. The Teensy's `NRF_BURST_ETH_LIMIT` must match this value. Larger frames are dropped and counted as `oversize`.
 * **Time base:** The master outputs a 1 PPS reference on COEX1. All nRF timestamps are nanoseconds since the PPS edge.
 * **Diagnostics:** A statistics block is logged every 5 s on the VCOM UART.
 

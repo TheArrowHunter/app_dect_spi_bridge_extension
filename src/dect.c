@@ -259,8 +259,10 @@ BUILD_ASSERT(TX_LEAD_TICKS >= MEASURED_RX_ACTIVE_TO_IDLE + MEASURED_TX_IDLE_TO_A
 /* 1 Mikrosekunde in 69.12 MHz Modem-Ticks */
 #define MAX_ALLOWED_DESYNC_TICKS   59LL //69LL  /* ~1.000 ns */
 
-/* Button 1 (sw0) aus dem Devicetree des DK-Boards holen */
-#define SW0_NODE DT_ALIAS(sw0)
+/* Button 3 (sw2, P0.18) aus dem Devicetree des DK-Boards holen.
+ * Nicht sw0/sw1: Button 1 = P0.08 (SPI RDY), Button 2 = P0.09 (SPI REQ).
+ */
+#define SW0_NODE DT_ALIAS(sw2)
 static const struct gpio_dt_spec button1 = GPIO_DT_SPEC_GET(SW0_NODE, gpios);
 
 /* Globales Flag für die Sende-Sperre */
