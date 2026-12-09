@@ -22,8 +22,6 @@ LOG_MODULE_REGISTER(dect, LOG_LEVEL_INF);
 
 #define CONFIG_ENABLE_SKEW_COMPENSATION_LOGGING 1
 
-#define CONFIG_ENABLE_HISTOGRAM_LOGGING 0
-
 #define CONFIG_ENABLE_FIRST_TX_RX_LOGGING 0
 
 #define CONFIG_ENABLE_COLDSTART_LOGGING 0
@@ -383,144 +381,8 @@ struct __attribute__((packed)) first_tx_payload {
 
 // Ende Sync-Logik
 
-//Histogramm für die Übertragungszeit der Frames
-static uint64_t frame_transmission_time;
-static int64_t delay_ticks; 
+/* Start der letzten Peer-Übertragung, für pps_phase_ticks (Slave) */
 static uint64_t peer_tx_start;
-
-/* ========================================================================= */
-/*  HISTOGRAMM                                                               */
-/* ========================================================================= */
-
-#define HIST_NUM_BINS         10LL      
-#define HIST_INITIAL_MIN_NS   1000000LL /* Start: 1.000.000 ns */
-#define HIST_INITIAL_MAX_NS   2000000LL /* Start: 2.000.000 ns */
-
-struct latency_histogram {
-    uint32_t bins[HIST_NUM_BINS];
-    uint32_t underflow;
-    uint32_t overflow;
-    uint32_t total_samples;
-    int64_t min_measured_ns;
-    int64_t max_measured_ns;
-    int64_t sum_ns;
-
-    int64_t current_min_ns;
-    int64_t current_max_ns;
-    int64_t current_bin_width_ns;
-};
-
-static struct latency_histogram hist = {
-    .min_measured_ns = INT64_MAX,
-    .max_measured_ns = INT64_MIN,
-    .current_min_ns = HIST_INITIAL_MIN_NS,
-    .current_max_ns = HIST_INITIAL_MAX_NS,
-    .current_bin_width_ns = (HIST_INITIAL_MAX_NS - HIST_INITIAL_MIN_NS) / HIST_NUM_BINS
-};
-
-/* ========================================================================= */
-/*  HISTOGRAMM                                                               */
-/* ========================================================================= */
-
-/**
- * @brief Sortiert eine gemessene Latenz (in ns) dynamisch in das Histogramm ein.
- * @param delay_ns Gemessener Delay / Übertragungszeit in Nanosekunden
- */
-static void histogram_add_sample(int64_t delay_ns)
-{
-    /* Plausibilitätsfilter: Ungültige Werte / Boot-Ausreißer ignorieren */
-    if (delay_ns < 0LL || delay_ns > 10000000LL) {
-        return;
-    }
-
-    hist.total_samples++;
-    hist.sum_ns += delay_ns;
-
-    if (delay_ns < hist.min_measured_ns) hist.min_measured_ns = delay_ns;
-    if (delay_ns > hist.max_measured_ns) hist.max_measured_ns = delay_ns;
-
-    if (delay_ns < hist.current_min_ns) {
-        hist.underflow++;
-        return;
-    }
-    if (delay_ns >= hist.current_max_ns) {
-        hist.overflow++;
-        return;
-    }
-
-    int bin_idx = (int)((delay_ns - hist.current_min_ns) / hist.current_bin_width_ns);
-    if (bin_idx >= HIST_NUM_BINS) {
-        bin_idx = HIST_NUM_BINS - 1;
-    }
-
-    hist.bins[bin_idx]++;
-}
-
-/**
- * @brief Gibt das Histogramm vollständig in Nanosekunden im Log aus.
- */
-static void histogram_print_and_reset(void)
-{
-    if (hist.total_samples == 0) {
-        LOG_INF("[HISTOGRAM] Keine gültigen Samples vorhanden.");
-        return;
-    }
-
-    int64_t mean_ns = hist.sum_ns / (int64_t)hist.total_samples;
-
-    LOG_INF("================ HISTOGRAM (%s) ================", ROLE_NAME);
-    LOG_INF(" Samples: %u | Min: %lld ns | Max: %lld ns | Mean: %lld ns", 
-        	hist.total_samples, 
-            (long long)hist.min_measured_ns, 
-            (long long)hist.max_measured_ns, 
-            (long long)mean_ns);
-    
-    LOG_INF(" Bin Width: %lld ns | Active Span: %lld ns", 
-            (long long)hist.current_bin_width_ns, 
-            (long long)(hist.current_max_ns - hist.current_min_ns));
-    LOG_INF(" ---------------------------------------------------------------");
-    
-    if (hist.underflow > 0) {
-        LOG_INF("   < %lld ns : %u samples (UNDERFLOW)", 
-                (long long)hist.current_min_ns, hist.underflow);
-    }
-
-    for (int i = 0; i < HIST_NUM_BINS; i++) {
-        int64_t bin_start_ns = hist.current_min_ns + (i * hist.current_bin_width_ns);
-        int64_t bin_end_ns = bin_start_ns + hist.current_bin_width_ns;
-
-        LOG_INF("   [%8lld - %8lld ns] : %u", 
-                (long long)bin_start_ns,
-                (long long)bin_end_ns,
-                hist.bins[i]);
-    }
-
-    if (hist.overflow > 0) {
-        LOG_INF("   >= %lld ns : %u samples (OVERFLOW)", 
-                (long long)hist.current_max_ns, hist.overflow);
-    }
-    LOG_INF("===============================================================");
-
-    /* Auto-Zoom für den nächsten Durchlauf */
-	if (hist.min_measured_ns != INT64_MAX && hist.max_measured_ns != INT64_MIN) {
-        int64_t data_span_ns = hist.max_measured_ns - hist.min_measured_ns;
-
-        /* Dynamisches Padding: 50% der Gemessenen Spanne (data_span_ns / 2) */
-        int64_t dynamic_padding_ns = data_span_ns / 2LL;
-
-        hist.current_min_ns = hist.min_measured_ns - dynamic_padding_ns;
-        hist.current_max_ns = hist.max_measured_ns + dynamic_padding_ns;
-		hist.current_bin_width_ns = (hist.current_max_ns - hist.current_min_ns) / HIST_NUM_BINS;
-	}
-
-    memset(hist.bins, 0, sizeof(hist.bins));
-    hist.underflow = 0;
-    hist.overflow = 0;
-    hist.total_samples = 0;
-    hist.sum_ns = 0;
-    hist.min_measured_ns = INT64_MAX;
-    hist.max_measured_ns = INT64_MIN;
-}
 
 /* ========================================================================= */
 // end new code
@@ -1402,8 +1264,6 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 	 */
 	len = pdu->app.t_rx.eth_payload_len;
 
-	/* für Histogramme */
-	frame_transmission_time = modem_time;
 	peer_tx_start = unwrap_tx_start(tx_start_lo, stf);
 
 	/* Clock tracking. With a fixed 1-master/1-slave pair, anything arriving
@@ -1443,8 +1303,6 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 			        acq_sample_count - 1, (long long)raw_offset);
 			#endif
 		}
-
-		delay_ticks = llabs((int64_t)frame_transmission_time - ((int64_t)peer_tx_start + pps_offset)); //Histogramm
 
 		sync_update(cycle, unwrap_tx_start(tx_start_lo, stf), stf);
 
@@ -1487,8 +1345,6 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 
 		clock_offset = (int64_t)stf - (int64_t)unwrap_tx_start(tx_start_lo, stf);
 		last_sync_cycle = cycle;
-
-		delay_ticks = (int64_t)frame_transmission_time - (int64_t)peer_tx_start; //Histogramm
 
 		// Round-trip delay: the master's own measurement of the two-way delay, in ns.
 
@@ -1543,8 +1399,6 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 			LOG_INF("===========================================================");
 		}
 		#endif
-
-		delay_ticks = llabs((int64_t)frame_transmission_time - ((int64_t)peer_tx_start - slave_offset)); //Histogramm
 
 		k_spin_unlock(&sync_lock, key);
 
@@ -1635,20 +1489,6 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 		}
 	}
 #endif
-
-	// In Nanosekunden umrechnen und in das Histogramm einsortieren
-    int64_t delay_ns = ticks_to_ns(delay_ticks);
-    histogram_add_sample(delay_ns);
-
-    // Alle 1000 Pakete (~3,3 Sekunden) das Histogramm im Terminal ausgeben
-    static uint32_t sample_counter = 0;
-    sample_counter++;
-    if (sample_counter >= 1000) {
-		#if IS_ENABLED(CONFIG_ENABLE_HISTOGRAM_LOGGING)
-        histogram_print_and_reset();
-		#endif
-        sample_counter = 0;
-    }
 }
 
 static void on_pcc_crc_err(const struct nrf_modem_dect_phy_pcc_crc_failure_event *evt)
