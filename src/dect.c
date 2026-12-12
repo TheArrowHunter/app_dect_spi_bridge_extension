@@ -315,12 +315,12 @@ void init_test_button(void)
     LOG_INF("Button 1 Toggle-Modus (TX On/Off) erfolgreich initialisiert.");
 }
 
-/* Drift-Messung über ein Block-Fenster */
-#define SKEW_CALC_INTERVAL_CYCLES  900u  /* Alle 900 Zyklen (~3 Sekunden) den Skew neu berechnen */
+/* Drift measurement over a block window */
+#define SKEW_CALC_INTERVAL_CYCLES  900u  /* recompute the skew every 900 cycles (~3 s) */
 
-/* Prädiktive Skew-Kompensation für den Freilauf (geschützt durch sync_lock) */
+/* Predictive skew compensation while coasting (guarded by sync_lock) */
 static int64_t learned_skew_ppb = 0;         /* Gelernte Drift in Parts per Billion */
-static int64_t skew_anchor_offset = 0;       /* Beginn des aktuellen Messfensters */
+static int64_t skew_anchor_offset = 0;       /* Start of the current measurement window */
 static uint32_t skew_anchor_cycle = 0;
 static bool skew_valid = false;
 
@@ -456,6 +456,12 @@ static uint64_t ns_to_ticks(uint64_t ns)
 static uint32_t slave_pps_phase_ticks; /* Eigene COEX1-PPS-Phase des Slaves */
 static bool slave_pps_phase_valid;
 
+/* Fixed hardware latency compensation of the slave's 1PPS phase in ns. Added to
+ * the phase reported to Teensy B: positive moves Teensy B's clock ahead by this
+ * amount (earlier PPS edge), negative moves it back (later edge).
+ */
+#define SLAVE_PPS_COMPENSATION_NS (300LL)
+
 static uint32_t compute_slave_pps_phase_ns(int64_t offset)
 {
 	if (!pps_phase_valid || !slave_pps_phase_valid)
@@ -470,7 +476,18 @@ static uint32_t compute_slave_pps_phase_ns(int64_t offset)
 		diff += (int64_t)PPS_PERIOD_TICKS;
 	}
 
-	return (uint32_t)ticks_to_ns(diff);
+	/* Wrap back into [0, 1 s) after the compensation */
+	int64_t phase_ns = ticks_to_ns(diff) + SLAVE_PPS_COMPENSATION_NS;
+	if (phase_ns < 0)
+	{
+		phase_ns += (int64_t)NSEC_PER_SEC;
+	}
+	else if (phase_ns >= (int64_t)NSEC_PER_SEC)
+	{
+		phase_ns -= (int64_t)NSEC_PER_SEC;
+	}
+
+	return (uint32_t)phase_ns;
 }
 #endif
 
@@ -926,9 +943,9 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 
 	if (!sync_valid)
 	{
-		/* Kaltstart oder Re-Sync: Messfenster neu beginnen, da der Offset
-		 * springen kann (z.B. nach einem Master-Neustart). Der gelernte
-		 * Drift ist eine Quarzeigenschaft und bleibt gültig.
+		/* Cold start or re-sync: restart the measurement window, since the
+		 * offset may jump (e.g. after a master reboot). The learned drift
+		 * is a property of the crystals and stays valid.
 		 */
 		skew_anchor_offset = offset;
 		skew_anchor_cycle = cycle;
@@ -948,13 +965,13 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 
 		uint32_t elapsed_cycles = cycle - skew_anchor_cycle;
 
-		/* Erst nach ausreichend vielen Zyklen den Drift berechnen */
+		/* Compute the drift only after enough cycles have passed */
 		if (elapsed_cycles >= SKEW_CALC_INTERVAL_CYCLES)
 		{
 			int64_t delta_offset = offset - skew_anchor_offset;
 			int64_t elapsed_ticks = (int64_t)elapsed_cycles * (int64_t)CYCLE;
 
-			/* Drift in PPB berechnen: (delta_ticks * 1e9) / total_ticks */
+			/* Drift in ppb: (delta_ticks * 1e9) / total_ticks */
 			int64_t calculated_skew_ppb = (delta_offset * 1000000000LL) / elapsed_ticks;
 
 			if (!skew_valid)
@@ -964,11 +981,11 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 			}
 			else
 			{
-				/* Exponentielle Glättung über die Blöcke */
+				/* Exponential smoothing across blocks */
 				learned_skew_ppb = (learned_skew_ppb * 7 + calculated_skew_ppb) / 8;
 			}
 
-			/* Ankerpunkt für den nächsten Block neu setzen */
+			/* Set the anchor for the next block */
 			skew_anchor_offset = offset;
 			skew_anchor_cycle = cycle;
 		}
