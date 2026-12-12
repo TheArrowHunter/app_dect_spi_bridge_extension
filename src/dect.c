@@ -22,12 +22,6 @@ LOG_MODULE_REGISTER(dect, LOG_LEVEL_INF);
 
 #define CONFIG_ENABLE_SKEW_COMPENSATION_LOGGING 1
 
-#define CONFIG_ENABLE_FIRST_TX_RX_LOGGING 0
-
-#define CONFIG_ENABLE_COLDSTART_LOGGING 0
-
-#define CONFIG_ENABLE_MASTER_CLOCK_SKEW_LOGGING 0
-
 BUILD_ASSERT(CONFIG_CARRIER, "Carrier must be configured according to local regulations");
 
 #if defined(CONFIG_TDMA_ROLE_MASTER)
@@ -321,65 +315,18 @@ void init_test_button(void)
     LOG_INF("Button 1 Toggle-Modus (TX On/Off) erfolgreich initialisiert.");
 }
 
-/* Alpha-Beta-Filter Parameter (alpha = 1/32, beta = 1/2048 -> kritisch gedämpft) */
-#define SYNC_ALPHA_SHIFT           5   /* alpha = 1 / 32 */
-#define SYNC_BETA_SHIFT            11  /* beta  = 1 / 2048 */
+/* Drift-Messung über ein Block-Fenster */
+#define SKEW_CALC_INTERVAL_CYCLES  900u  /* Alle 900 Zyklen (~3 Sekunden) den Skew neu berechnen */
 
-/* Filter-Zustand (geschützt durch sync_lock) */
+/* Prädiktive Skew-Kompensation für den Freilauf (geschützt durch sync_lock) */
 static int64_t learned_skew_ppb = 0;         /* Gelernte Drift in Parts per Billion */
-static int64_t filter_frac_q16 = 0;          /* Sub-Tick-Rest des Offsets [-32768..32767] */
-static int64_t skew_ppb_rem = 0;             /* Sub-PPB-Rest für den Beta-Integrator */
-static uint32_t last_filter_cycle = 0;
+static int64_t skew_anchor_offset = 0;       /* Beginn des aktuellen Messfensters */
+static uint32_t skew_anchor_cycle = 0;
 static bool skew_valid = false;
 
 /* Trackt den letzten Zyklus, für den der Skew im Freilauf kompensiert wurde */
 static uint32_t last_compensated_cycle = 0;
 static int64_t skew_remainder_ppb_ticks = 0;
-
-// erste Master/Slave Nachricht gesendet empfangen
-static bool master_first_tx_logged = false;
-static bool master_first_rx_logged = false;
-static bool slave_first_rx_logged = false;
-static bool slave_first_tx_logged = false;
-
-void log_master_first_tx(uint32_t start_tick)
-{
-    if (!master_first_tx_logged) {
-        master_first_tx_logged = true;
-		#if IS_ENABLED(CONFIG_ENABLE_FIRST_TX_RX_LOGGING)
-		int64_t uptime_ms = k_uptime_get();
-        LOG_INF("[TIMING] Master FIRST TX sent at uptime: %lld ms (Tick: %u)", 
-                (long long)uptime_ms, start_tick);
-		#endif
-    }
-}
-
-void log_slave_first_tx(uint32_t start_tick)
-{
-    if (!slave_first_tx_logged) {
-        slave_first_tx_logged = true;
-        int64_t uptime_ms = k_uptime_get();
-		#if IS_ENABLED(CONFIG_ENABLE_FIRST_TX_RX_LOGGING)
-        LOG_INF("[TIMING] Slave FIRST TX (Reply) sent at uptime: %lld ms (Tick: %u)", 
-                (long long)uptime_ms, start_tick);
-		#endif
-    }
-}
-
-#define MAX_ACQ_SAMPLES 5
-
-/* Puffer für die Akquisitions-Offsets */
-static int64_t acq_offsets[MAX_ACQ_SAMPLES];
-static uint8_t acq_sample_count = 0;
-
-/* Payload-Struktur für das allererste TX-Paket */
-struct __attribute__((packed)) first_tx_payload {
-    uint8_t count;                       /* Anzahl gespeicherter Offsets */
-    int64_t offsets[MAX_ACQ_SAMPLES];    /* Die Offsets der Pakete 0, 1, 2... */
-    int64_t final_grid_offset;           /* Der letztlich für das Grid genutzte Offset */
-};
-
-// Ende Sync-Logik
 
 /* Start der letzten Peer-Übertragung, für pps_phase_ticks (Slave) */
 static uint64_t peer_tx_start;
@@ -800,34 +747,13 @@ static uint16_t build_tx_pdu(struct dect_pdu *pdu, uint32_t cycle, uint64_t star
 	/* Do not radiate the tail of an older, longer frame. */
 	memset(pdu->eth + eth_len, 0, DECT_MAX_ETH_BYTES - eth_len);
 
+#if defined(CONFIG_TDMA_ROLE_MASTER)
 	if (eth_len == 0)
 	{
-		#if defined(CONFIG_TDMA_ROLE_SLAVE)
-			/* Wenn das der allererste TX-Burst ist, schicken wir das Log-Array mit */
-			if (!slave_first_tx_logged) {
-				struct first_tx_payload acq_data = {
-					.count = acq_sample_count,
-					.final_grid_offset = clock_offset
-				};
-				for (int i = 0; i < acq_sample_count; i++) {
-					acq_data.offsets[i] = acq_offsets[i];
-				}
-				memcpy(pdu->eth, &acq_data, sizeof(acq_data));
-			} else {
-				/* Regulärer Betrieb: Nur den aktuellen Offset mitschicken */
-				/* Slave schickt seinen eigenen gemessenen Offset zum Master */
-				int64_t slave_offset = clock_offset;
-				memcpy(pdu->eth, &slave_offset, sizeof(slave_offset));
-			}
-		#else
-			/* Master-Keepalive: PPS-Phase für den Slave mitschicken */
-			/* Keepalive: eth[] carries the PPS phase, see struct dect_pdu.
-			* The master's own value is what matters; the master ignores
-			* the slave's copy.
-			*/
-			memcpy(pdu->eth, &pps_phase_ticks, sizeof(pps_phase_ticks));
-		#endif
+		/* Keepalive: eth[] carries the PPS phase, see struct dect_pdu. */
+		memcpy(pdu->eth, &pps_phase_ticks, sizeof(pps_phase_ticks));
 	}
+#endif
 	return eth_len;
 }
 
@@ -874,12 +800,6 @@ static void schedule_tx(uint32_t cycle)
 		.data = (uint8_t *)pdu,
 		.data_size = TBS_BYTES, /* must equal the TBS exactly */
 	};
-
-	#if defined(CONFIG_TDMA_ROLE_MASTER)
-		log_master_first_tx((uint32_t)start);
-	#else
-		log_slave_first_tx((uint32_t)start);
-	#endif
 
 	err = nrf_modem_dect_phy_tx(&tx);
 	if (err)
@@ -999,26 +919,24 @@ static void arm_tx_timer(uint32_t cycle)
  */
 static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 {
-	int64_t raw_offset = (int64_t)stf - (int64_t)peer_tx;
-	uint64_t raw_epoch = (uint64_t)((int64_t)peer_tx + raw_offset -
+	int64_t offset = (int64_t)stf - (int64_t)peer_tx;
+	uint64_t new_epoch = (uint64_t)((int64_t)peer_tx + offset -
 					(int64_t)cycle * CYCLE);
 	k_spinlock_key_t key = k_spin_lock(&sync_lock);
 
 	if (!sync_valid)
 	{
-		/* Kaltstart oder Re-Sync: Filter sofort auf den ersten Messwert setzen */
-		clock_offset = raw_offset;
-		filter_frac_q16 = 0;
-		learned_skew_ppb = 0;
-		skew_ppb_rem = 0;
-		skew_valid = false;
-		last_filter_cycle = cycle;
+		/* Kaltstart oder Re-Sync: Messfenster neu beginnen, da der Offset
+		 * springen kann (z.B. nach einem Master-Neustart). Der gelernte
+		 * Drift ist eine Quarzeigenschaft und bleibt gültig.
+		 */
+		skew_anchor_offset = offset;
+		skew_anchor_cycle = cycle;
 	}
 	else
 	{
-		int64_t residual = (int64_t)raw_epoch - (int64_t)epoch;
+		int64_t residual = (int64_t)new_epoch - (int64_t)epoch;
 
-		/* Ausreißer verwerfen, bevor sie den Filterzustand verfälschen */
 		if (llabs(residual) > SYNC_ACCEPT_TICKS)
 		{
 			k_spin_unlock(&sync_lock, key);
@@ -1028,73 +946,36 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 			return;
 		}
 
-		/* 1. Prädiktion: Geschätzten Offset um den gelernten Drift fortschreiben
-		 *    65536 / 1e9 == 128 / 1953125 (exakt gekürzt, kein Überlauf)
+		uint32_t elapsed_cycles = cycle - skew_anchor_cycle;
+
+		/* Erst nach ausreichend vielen Zyklen den Drift berechnen */
+		if (elapsed_cycles >= SKEW_CALC_INTERVAL_CYCLES)
+		{
+			int64_t delta_offset = offset - skew_anchor_offset;
+			int64_t elapsed_ticks = (int64_t)elapsed_cycles * (int64_t)CYCLE;
+
+			/* Drift in PPB berechnen: (delta_ticks * 1e9) / total_ticks */
+			int64_t calculated_skew_ppb = (delta_offset * 1000000000LL) / elapsed_ticks;
+
+			if (!skew_valid)
+			{
+				learned_skew_ppb = calculated_skew_ppb;
+				skew_valid = true;
+			}
+			else
+			{
+				/* Exponentielle Glättung über die Blöcke */
+				learned_skew_ppb = (learned_skew_ppb * 7 + calculated_skew_ppb) / 8;
+			}
+
+			/* Ankerpunkt für den nächsten Block neu setzen */
+			skew_anchor_offset = offset;
+			skew_anchor_cycle = cycle;
+		}
+
+		/* The residual is the error of the previous prediction and is
+		 * the sync-quality measurement reported in dect_log_stats().
 		 */
-		uint32_t dt_cycles = cycle - last_filter_cycle;
-		if (dt_cycles == 0)
-		{
-			dt_cycles = 1;
-		}
-
-		/* Nur die Zyklen prädizieren, die tx_thread() im Coasting noch NICHT kompensiert hat */
-		int64_t unpred_cycles = (int64_t)cycle - (int64_t)last_compensated_cycle;
-		if (unpred_cycles < 0)
-		{
-			unpred_cycles = 0;
-		}
-
-		int64_t elapsed_ticks = (int64_t)dt_cycles * (int64_t)CYCLE;
-		int64_t unpred_ticks = unpred_cycles * (int64_t)CYCLE;
-
-		/* 1. Prädiktion nur über die noch unkompensierten Zyklen */
-		int64_t pred_offset = clock_offset;
-		int64_t pred_frac_q16 = filter_frac_q16 +
-			((learned_skew_ppb * unpred_ticks * 128LL) / 1953125LL);
-
-		while (pred_frac_q16 >= 32768LL)
-		{
-			pred_offset++;
-			pred_frac_q16 -= 65536LL;
-		}
-		while (pred_frac_q16 < -32768LL)
-		{
-			pred_offset--;
-			pred_frac_q16 += 65536LL;
-		}
-
-		/* 2. Innovation (Abweichung Rohwert zu Prädiktion) in Q16-Ticks */
-		int64_t error_q16 = ((raw_offset - pred_offset) << 16) - pred_frac_q16;
-
-		/* 3. Alpha-Korrektur (alpha = 1/32, symmetrische Division gegen Bias) */
-		pred_frac_q16 += error_q16 / (1LL << SYNC_ALPHA_SHIFT);
-
-		while (pred_frac_q16 >= 32768LL)
-		{
-			pred_offset++;
-			pred_frac_q16 -= 65536LL;
-		}
-		while (pred_frac_q16 < -32768LL)
-		{
-			pred_offset--;
-			pred_frac_q16 += 65536LL;
-		}
-
-		/* 4. Beta-Korrektur für den Quarz-Drift (beta = 1/2048)
-		 *    1e9 / (65536 * 2048) == 1953125 / 262144
-		 */
-		int64_t beta_num = (error_q16 * 1953125LL) + skew_ppb_rem;
-		int64_t beta_den = 262144LL * elapsed_ticks;
-
-		learned_skew_ppb += beta_num / beta_den;
-		skew_ppb_rem = beta_num % beta_den;
-		skew_valid = true;
-
-		clock_offset = pred_offset;
-		filter_frac_q16 = pred_frac_q16;
-		last_filter_cycle = cycle;
-
-		/* Statistik-Residuen für dect_log_stats() */
 		if (resid.n == 0 || residual < resid.min)
 		{
 			resid.min = residual;
@@ -1107,9 +988,8 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 		resid.n++;
 	}
 
-	/* TDMA-Grid-Epoch aus dem geglätteten Offset ableiten */
-	epoch = (uint64_t)((int64_t)peer_tx + clock_offset -
-			   (int64_t)cycle * CYCLE);
+	epoch = new_epoch;
+	clock_offset = offset;
 
 	last_sync_cycle = cycle;
 	last_compensated_cycle = cycle;
@@ -1289,20 +1169,9 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
             /* Synchronisation als ungültig markieren & State zurücksetzen */
             sync_valid = false;
             state = STATE_ACQUIRING;
-            acq_sample_count = 0; /* Reset für Kaltstart-Messung */
         }
 
 		k_spin_unlock(&sync_lock, key);
-
-		//speichere erste Offsets für die spätere Auswertung um die Synchronisation zu überprüfen
-		if (state == STATE_ACQUIRING && acq_sample_count < MAX_ACQ_SAMPLES) {
-			int64_t raw_offset = (int64_t)stf - (int64_t)unwrap_tx_start(tx_start_lo, stf);
-			acq_offsets[acq_sample_count++] = raw_offset;
-			#if IS_ENABLED(CONFIG_ENABLE_COLDSTART_LOGGING)
-			LOG_INF("[ACQ DATA] Sample #%u Offset: %lld ticks", 
-			        acq_sample_count - 1, (long long)raw_offset);
-			#endif
-		}
 
 		sync_update(cycle, unwrap_tx_start(tx_start_lo, stf), stf);
 
@@ -1321,143 +1190,17 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 					cycle, (long long)clock_offset);
 			k_sem_give(&tick_sem);
 		}
-		
-		if (!slave_first_rx_logged) {
-			slave_first_rx_logged = true;
-			#if IS_ENABLED(CONFIG_ENABLE_FIRST_TX_RX_LOGGING)
-			int64_t uptime_ms = k_uptime_get();
-			LOG_INF("[TIMING] Slave FIRST RX (Master Beacon) at uptime: %lld ms (STF: %u)", 
-					(long long)uptime_ms, stf);
-			#endif		
-		}
 	}	
 #else
 	{
-		/* The master needs no sync, but the same expression the slave
-		 * uses gives the two-way solution:
-		 *   offset_slave  = -theta + d      offset_master = +theta + d
-		 *   d = (offset_master + offset_slave) / 2
-		 * where d is propagation plus TX/RX chain asymmetry.
+		/* The master needs no sync; its offset is only reported in
+		 * dect_log_stats().
 		 */
 		k_spinlock_key_t key = k_spin_lock(&sync_lock);
 
-		static int64_t round_trip_ns;
-
 		clock_offset = (int64_t)stf - (int64_t)unwrap_tx_start(tx_start_lo, stf);
 		last_sync_cycle = cycle;
-
-		// Round-trip delay: the master's own measurement of the two-way delay, in ns.
-
-		int64_t slave_offset = 0;
-		memcpy(&slave_offset, pdu->eth, sizeof(slave_offset));
-
-		/* Master berechnet seinen eigenen Offset für diesen Zyklus */
-		int64_t master_offset = (int64_t)stf - (int64_t)unwrap_tx_start(tx_start_lo, stf);
-
-		/* Durch die Addition löscht sich der Clock Drift (+theta und -theta) komplett aus! */
-		int64_t true_two_way_ticks = master_offset + slave_offset;
-		int64_t true_one_way_ticks = true_two_way_ticks / 2;
-
-		int64_t true_one_way_ns = ticks_to_ns(true_one_way_ticks);
-
-		/* 4. Block-Mittelwert über 5000 Samples */
-		static int64_t ns_accumulator = 0;
-		static uint32_t sample_count = 0;
-
-		ns_accumulator += true_one_way_ns;
-		sample_count++;
-
-		// Round-trip delay end 
-
-		/* Auswertung des ALLERERSTEN Slave-Pakets auf dem Master */
-		#if IS_ENABLED(CONFIG_ENABLE_COLDSTART_LOGGING)
-		if (!master_first_rx_logged) {
-			struct first_tx_payload *acq_data = (struct first_tx_payload *)pdu->eth;
-
-			LOG_INF("========== COLDSTART PRE-SYNC TWO-WAY EVALUATION ==========");
-			LOG_INF("Slave reported %u acquisition samples before Grid-Lock:", acq_data->count);
-
-			if (acq_data->count > 0) {
-				for (int i = 0; i < acq_data->count; i++) {
-					int64_t sample_slave_offset = acq_data->offsets[i];
-					
-					/* Two-Way Delay für dieses Pre-Sync Sample berechnen */
-					int64_t sample_two_way_ticks = master_offset + sample_slave_offset;
-					int64_t sample_one_way_ticks = sample_two_way_ticks / 2;
-					int64_t sample_one_way_ns = ticks_to_ns(sample_one_way_ticks);
-
-					LOG_INF("  [Pre-Sync #%d] S_Off: %lld t | TwoWay: %lld t | OneWay: %lld t (%lld ns)",
-							i,
-							(long long)sample_slave_offset,
-							(long long)sample_two_way_ticks,
-							(long long)sample_one_way_ticks,
-							(long long)sample_one_way_ns);
-				}
-			}
-			LOG_INF("  [Grid Start] Final Used Offset: %lld ticks", 
-			        (long long)acq_data->final_grid_offset);
-			LOG_INF("===========================================================");
-		}
-		#endif
-
 		k_spin_unlock(&sync_lock, key);
-
-		if (!master_first_rx_logged) {
-			master_first_rx_logged = true;
-			int64_t uptime_ms = k_uptime_get();
-			#if IS_ENABLED(CONFIG_ENABLE_FIRST_TX_RX_LOGGING)
-			LOG_INF("[TIMING] Master FIRST RX received from Slave at uptime: %lld ms (STF: %llu)", 
-					(long long)uptime_ms, (unsigned long long)stf);
-			#endif		
-		}
-		
-		// Überprüfung: Wurde der Block von 5000 Samples erreicht?
-		#if IS_ENABLED(CONFIG_ENABLE_MASTER_CLOCK_SKEW_BLOCK_LOGGING)
-		if (sample_count >= 5000)
-		{
-			// Exakter arithmetischer Mittelwert des Blocks
-			int64_t avg_one_way_ns = ns_accumulator / sample_count;
-
-			LOG_INF("Block Avg (5000 samples): clock skew: %lld ns (raw sample: %lld ticks / %lld ns)",
-					(long long)avg_one_way_ns,
-					(long long)true_one_way_ticks,
-					(long long)true_one_way_ns);
-
-			// Akkumulator und Zähler für den nächsten 5000er-Block zurücksetzen
-			ns_accumulator = 0;
-			sample_count = 0;
-		}
-		#endif
-		/* Statischer Zähler für die empfangenen Samples seit dem Kaltstart */
-		static uint32_t startup_samples = 0;
-		static int64_t prev_slave_offset = 0;
-
-		/* 2. Clock Skew / Drift-Berechnung (Änderung des Slave-Offsets pro Zyklus in Ticks) */
-		int64_t clock_skew_ticks = slave_offset - prev_slave_offset;
-		prev_slave_offset = slave_offset;
-
-		/* 3. High-Frequency Logging für die ersten 10 Samples */
-		if (startup_samples < 10)
-		{
-			// Ausgabe jedes 10. Samples (~33 ms Raster), um das RTT-Terminal nicht zu überfluten
-//			if (startup_samples % 10 == 0)
-//			{
-				// Umrechnung des Skews in ppb (1 Tick ≈ 14.46 ns bei 69.12 MHz, cycle = 3.33ms)
-				// skew_ticks * 14.468 ns / 0.00333 s ≈ skew_ticks * 4341 ppb
-				#if IS_ENABLED(CONFIG_ENABLE_COLDSTART_LOGGING)
-				LOG_INF("[COLDSTART #%04u] M_Off: %lld t | S_Off: %lld t | OneWay: %lld t | OneWay: %lld ns) | Skew: %lld t",
-						startup_samples,
-						(long long)master_offset,
-						(long long)slave_offset,
-						(long long)(true_two_way_ticks/2),
-						(long long)ticks_to_ns(true_two_way_ticks / 2),
-						(long long)clock_skew_ticks);
-				#endif
-//			}
-			
-			startup_samples++;
-		}
-		
 	}
 #endif
 
@@ -1714,7 +1457,6 @@ static void tx_thread(void)
 			continue; /* draining/acquiring: no TX, no re-arm */
 		}
 #if defined(CONFIG_TDMA_ROLE_SLAVE)		
-		bool notify_pps = false;
 		k_spinlock_key_t key = k_spin_lock(&sync_lock);
 
 		/* 1. Differenz zum letzten bereits kompensierten Zyklus berechnen */
@@ -1739,7 +1481,6 @@ static void tx_thread(void)
 			if (drift_ticks != 0) {
 				epoch += drift_ticks;
 				clock_offset += drift_ticks;
-				notify_pps = true;
 			}
 
 			#if IS_ENABLED(CONFIG_ENABLE_SKEW_COMPENSATION_LOGGING)
