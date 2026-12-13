@@ -11,16 +11,7 @@
 
 #include "bridge.h"
 
-#include <zephyr/drivers/gpio.h>
-
 LOG_MODULE_REGISTER(dect, LOG_LEVEL_INF);
-
-// Bestimmtes Logging an- und ausschalten, um die Latenz zu messen. Nur für Testzwecke!
-// 1 = aktiv 0 = deaktiviert
-
-#define CONFIG_ENABLE_COASTING_TIMEOUT 0
-
-#define CONFIG_ENABLE_SKEW_COMPENSATION_LOGGING 1
 
 BUILD_ASSERT(CONFIG_CARRIER, "Carrier must be configured according to local regulations");
 
@@ -243,105 +234,16 @@ BUILD_ASSERT(TX_LEAD_TICKS >= MEASURED_RX_ACTIVE_TO_IDLE + MEASURED_TX_IDLE_TO_A
 #define APP_BYTES 34
 #define DECT_MAX_ETH_BYTES (TBS_BYTES - APP_BYTES)
 
-
-/* ========================================================================= */
-// new code
-/* ========================================================================= */
-
-/* 1 Mikrosekunde in 69.12 MHz Modem-Ticks */
-#define MAX_ALLOWED_DESYNC_TICKS   59LL //69LL  /* ~1.000 ns */
-
-/* Button 3 (sw2, P0.18) aus dem Devicetree des DK-Boards holen.
- * Nicht sw0/sw1: Button 1 = P0.08 (SPI RDY), Button 2 = P0.09 (SPI REQ).
- */
-#define SW0_NODE DT_ALIAS(sw2)
-static const struct gpio_dt_spec button1 = GPIO_DT_SPEC_GET(SW0_NODE, gpios);
-
-/* Globales Flag für die Sende-Sperre */
-static volatile bool tx_suppressed = false;
-static struct gpio_callback button_cb_data;
-
-/**
- * @brief Interrupt-Handler: Schaltet die Sende-Sperre bei JEDEM Tastendruck um (Toggle)
- */
-static void button1_pressed_callback(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
-{
-    static int64_t last_press_time = 0;
-    int64_t now = k_uptime_get();
-
-    /* Entprellung (Debounce): Tappendrücke innerhalb von 250 ms ignorieren */
-    if (now - last_press_time < 250) {
-        return;
-    }
-    last_press_time = now;
-
-    /* Zustand der Sendesperre umkehren (Toggle) */
-    tx_suppressed = !tx_suppressed;
-
-    if (tx_suppressed) {
-        LOG_WRN("[TEST] Button 1 GEDRÜCKT -> Senden UNTERBROCHEN (Schalter: AUS)");
-    } else {
-        LOG_INF("[TEST] Button 1 GEDRÜCKT -> Senden WIEDERAUFGENOMMEN (Schalter: EIN)");
-    }
-}
-
-/**
- * @brief Initialisiert Button 1 mit Interrupt NUR auf der steigenden Flanke (Drücken)
- */
-void init_test_button(void)
-{
-    int ret;
-
-    if (!gpio_is_ready_dt(&button1)) {
-        LOG_ERR("Error: GPIO Button device not ready");
-        return;
-    }
-
-    ret = gpio_pin_configure_dt(&button1, GPIO_INPUT);
-    if (ret < 0) {
-        LOG_ERR("Error %d: failed to configure button pin", ret);
-        return;
-    }
-
-    /* WICHTIG: Ändern auf GPIO_INT_EDGE_TO_ACTIVE (NUR beim Drücken auslösen, nicht beim Loslassen!) */
-    ret = gpio_pin_interrupt_configure_dt(&button1, GPIO_INT_EDGE_TO_ACTIVE);
-    if (ret < 0) {
-        LOG_ERR("Error %d: failed to configure interrupt on button pin", ret);
-        return;
-    }
-
-    gpio_init_callback(&button_cb_data, button1_pressed_callback, BIT(button1.pin));
-    gpio_add_callback(button1.port, &button_cb_data);
-    LOG_INF("Button 1 Toggle-Modus (TX On/Off) erfolgreich initialisiert.");
-}
-
-/* Drift measurement over a block window */
-#define SKEW_CALC_INTERVAL_CYCLES  900u  /* recompute the skew every 900 cycles (~3 s) */
-
-/* Predictive skew compensation while coasting (guarded by sync_lock) */
-static int64_t learned_skew_ppb = 0;         /* Gelernte Drift in Parts per Billion */
-static int64_t skew_anchor_offset = 0;       /* Start of the current measurement window */
-static uint32_t skew_anchor_cycle = 0;
-static bool skew_valid = false;
-
-/* Trackt den letzten Zyklus, für den der Skew im Freilauf kompensiert wurde */
-static uint32_t last_compensated_cycle = 0;
-static int64_t skew_remainder_ppb_ticks = 0;
-
 /* Start der letzten Peer-Übertragung, für pps_phase_ticks (Slave) */
 static uint64_t peer_tx_start;
-
-/* ========================================================================= */
-// end new code
-/* ========================================================================= */
 
 /* One transport block. There is no separate link header: the link is a fixed
  * 1-master/1-slave pair, and integrity is left to the DECT PHY's own CRC (a
  * corrupted transport block never reaches on_pdc()).
  *
- * The one piece of state that does need to cross the link, the master's PPS
- * phase (see ns_since_pps()), rides in the first 4 bytes of eth[] on keepalive
- * bursts (eth_payload_len == 0), which are otherwise all-zero padding.
+ * Keepalive bursts (eth_payload_len == 0) carry only the header, eth[] is
+ * all-zero padding. The slave derives the master's PPS phase (see
+ * ns_since_pps()) from tx_start_lo and dect_tx_ns in the header of every burst.
  */
 struct dect_pdu
 {
@@ -418,8 +320,8 @@ static uint32_t last_sync_cycle;
 static enum tdma_state state = STATE_ACQUIRING;
 
 /* PPS phase, see ns_since_pps(). Master: its own phase, measured once at boot
- * with clock_sync_get_pulse_info(). Slave: the master's phase, learned from
- * the master's keepalive bursts.
+ * with clock_sync_get_pulse_info(). Slave: the master's phase, derived from
+ * the header of every received burst in on_pdc().
  */
 static uint32_t pps_phase_ticks;
 static bool pps_phase_valid;
@@ -764,28 +666,11 @@ static uint16_t build_tx_pdu(struct dect_pdu *pdu, uint32_t cycle, uint64_t star
 	/* Do not radiate the tail of an older, longer frame. */
 	memset(pdu->eth + eth_len, 0, DECT_MAX_ETH_BYTES - eth_len);
 
-#if defined(CONFIG_TDMA_ROLE_MASTER)
-	if (eth_len == 0)
-	{
-		/* Keepalive: eth[] carries the PPS phase, see struct dect_pdu. */
-		memcpy(pdu->eth, &pps_phase_ticks, sizeof(pps_phase_ticks));
-	}
-#endif
 	return eth_len;
 }
 
 static void schedule_tx(uint32_t cycle)
 {
-	/* Wenn Button 1 gedrückt ist, brechen wir das Senden hier einfach ab! */
-    if (tx_suppressed) {
-        /* Optional: Zähler hochzählen oder Log zur Kontrolle */
-        static uint32_t skip_cnt = 0;
-        if (skip_cnt++ % 300 == 0) { /* Alle ~1s ein Log, um RTT nicht zu fluten */
-            LOG_WRN("Master TX paused (Button 1 held down)...");
-        }
-        return; /* PAKET NICHT AN DEN PHY GEBEN -> Funkpause! */
-    }
-
 	uint64_t start = (uint64_t)((int64_t)cycle_base(cycle) + MY_TX_OFFSET);
 	struct dect_pdu *pdu = &tx_pdu[cycle % ARRAY_SIZE(tx_pdu)];
 	uint16_t eth_len;
@@ -941,16 +826,7 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 					(int64_t)cycle * CYCLE);
 	k_spinlock_key_t key = k_spin_lock(&sync_lock);
 
-	if (!sync_valid)
-	{
-		/* Cold start or re-sync: restart the measurement window, since the
-		 * offset may jump (e.g. after a master reboot). The learned drift
-		 * is a property of the crystals and stays valid.
-		 */
-		skew_anchor_offset = offset;
-		skew_anchor_cycle = cycle;
-	}
-	else
+	if (sync_valid)
 	{
 		int64_t residual = (int64_t)new_epoch - (int64_t)epoch;
 
@@ -961,33 +837,6 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 			LOG_WRN("anchor outlier cycle %u, residual %lld ticks",
 				cycle, residual);
 			return;
-		}
-
-		uint32_t elapsed_cycles = cycle - skew_anchor_cycle;
-
-		/* Compute the drift only after enough cycles have passed */
-		if (elapsed_cycles >= SKEW_CALC_INTERVAL_CYCLES)
-		{
-			int64_t delta_offset = offset - skew_anchor_offset;
-			int64_t elapsed_ticks = (int64_t)elapsed_cycles * (int64_t)CYCLE;
-
-			/* Drift in ppb: (delta_ticks * 1e9) / total_ticks */
-			int64_t calculated_skew_ppb = (delta_offset * 1000000000LL) / elapsed_ticks;
-
-			if (!skew_valid)
-			{
-				learned_skew_ppb = calculated_skew_ppb;
-				skew_valid = true;
-			}
-			else
-			{
-				/* Exponential smoothing across blocks */
-				learned_skew_ppb = (learned_skew_ppb * 7 + calculated_skew_ppb) / 8;
-			}
-
-			/* Set the anchor for the next block */
-			skew_anchor_offset = offset;
-			skew_anchor_cycle = cycle;
 		}
 
 		/* The residual is the error of the previous prediction and is
@@ -1009,8 +858,6 @@ static void sync_update(uint32_t cycle, uint64_t peer_tx, uint64_t stf)
 	clock_offset = offset;
 
 	last_sync_cycle = cycle;
-	last_compensated_cycle = cycle;
-	skew_remainder_ppb_ticks = 0;
 	sync_valid = true;
 
 	k_spin_unlock(&sync_lock, key);
@@ -1137,8 +984,7 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 	atomic_inc(&stats.pdc);
 
 	/* Every burst is a fixed-size transport block, so a legitimate event is
-	 * always TBS_BYTES; this also makes the unconditional eth[0..4) read
-	 * below safe.
+	 * always TBS_BYTES; this also makes the header reads below safe.
 	 */
 	if (evt->len < TBS_BYTES)
 	{
@@ -1156,9 +1002,7 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 	cycle = pdu->app.dect_sched_header.cycle;
 	tx_start_lo = pdu->app.dect_sched_header.tx_start_lo;
 
-	/* 0 means keepalive. Needed early: on a slave, eth[0..4) holds the PPS
-	 * phase rather than payload when it is 0.
-	 */
+	/* 0 means keepalive. */
 	len = pdu->app.t_rx.eth_payload_len;
 
 	peer_tx_start = unwrap_tx_start(tx_start_lo, stf);
@@ -1172,22 +1016,6 @@ static void on_pdc(const struct nrf_modem_dect_phy_pdc_event *evt)
 		k_spinlock_key_t key = k_spin_lock(&sync_lock);
 
 		first = !sync_valid;
-
-		/* 1. Berechne den rohen Phasensprung / Fehler für dieses Paket */
-        int64_t current_raw_offset = (int64_t)stf - (int64_t)unwrap_tx_start(tx_start_lo, stf);
-        int64_t phase_error_ticks = llabs(current_raw_offset - clock_offset);
-
-        /* 2. Prüfe, ob wir außerhalb des 1 µs Fensters liegen */
-        if (!first && phase_error_ticks > MAX_ALLOWED_DESYNC_TICKS) {
-            LOG_WRN("[SYNC LOSS] Phase Drift > 1us detected: %lld ticks (%lld ns)! Re-synchronizing...",
-                    (long long)phase_error_ticks, 
-                    (long long)ticks_to_ns(phase_error_ticks));
-            
-            /* Synchronisation als ungültig markieren & State zurücksetzen */
-            sync_valid = false;
-            state = STATE_ACQUIRING;
-        }
-
 		k_spin_unlock(&sync_lock, key);
 
 		sync_update(cycle, unwrap_tx_start(tx_start_lo, stf), stf);
@@ -1416,7 +1244,6 @@ static void scheduler_thread(void)
 				schedule_rx(next_rx_cycle++);
 			}
 #if defined(CONFIG_TDMA_ROLE_SLAVE)
-			#if IS_ENABLED(CONFIG_ENABLE_COASTING_TIMEOUT)
 			if (cycles_since_sync() > MAX_COAST_CYCLES)
 			{
 				LOG_ERR("sync lost after %u cycles, draining",
@@ -1424,7 +1251,6 @@ static void scheduler_thread(void)
 				k_timer_stop(&tx_timer);
 				state = STATE_DRAINING;
 			}
-			#endif
 #endif
 			break;
 
@@ -1473,44 +1299,6 @@ static void tx_thread(void)
 		{
 			continue; /* draining/acquiring: no TX, no re-arm */
 		}
-#if defined(CONFIG_TDMA_ROLE_SLAVE)		
-		k_spinlock_key_t key = k_spin_lock(&sync_lock);
-
-		/* 1. Differenz zum letzten bereits kompensierten Zyklus berechnen */
-		uint32_t uncompensated_cycles = next_tx_cycle - last_compensated_cycle;
-
-		if (uncompensated_cycles > 1 && skew_valid) {
-			/* Drift nur für die NEUEN verpassten Zyklen berechnen */
-			uint32_t cycles_to_add = uncompensated_cycles - 1;
-			/* 1. Berechne den genauen Zuwachs an PPB-Ticks für die verpassten Zyklen */
-			int64_t added_ppb_ticks = learned_skew_ppb * (int64_t)CYCLE * (int64_t)cycles_to_add;
-
-			/* 2. Addiere den Zuwachs auf den Akkumulator-Puffer */
-			skew_remainder_ppb_ticks += added_ppb_ticks;
-
-			/* 3. Ermittle, wie viele GANZE Ticks im Puffer stecken (Division durch 1e9) */
-			int64_t drift_ticks = skew_remainder_ppb_ticks / 1000000000LL;
-
-			/* 4. Ziehe die verbuchten ganzen Ticks vom Puffer ab (der Rest bleibt für das nächste Mal) */
-			skew_remainder_ppb_ticks %= 1000000000LL;
-			
-			/* 5. Nur wenn mindestens 1 ganzer Tick aufgelaufen ist, Zeitgitter anpassen */
-			if (drift_ticks != 0) {
-				epoch += drift_ticks;
-				clock_offset += drift_ticks;
-			}
-
-			#if IS_ENABLED(CONFIG_ENABLE_SKEW_COMPENSATION_LOGGING)
-			if (uncompensated_cycles == 2) {
-				LOG_WRN("[COASTING] Active at cycle %u (frozen skew: %lld ppb)",
-						next_tx_cycle, (long long)learned_skew_ppb);
-			}
-			#endif
-
-			last_compensated_cycle = next_tx_cycle - 1;
-		}
-		k_spin_unlock(&sync_lock, key);
-#endif		
 		schedule_tx(next_tx_cycle);
 		arm_tx_timer(++next_tx_cycle);
 	}
