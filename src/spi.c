@@ -37,7 +37,7 @@ static struct k_poll_event spi_done_evt;
 static struct
 {
 	atomic_t rx_frames, tx_frames, rx_bytes, tx_bytes;
-	atomic_t len_err, xfer_err, nobuf, qfull, hdr_len_mismatch;
+	atomic_t len_err, xfer_err, nobuf, hdr_len_mismatch;
 } sstats;
 
 /* Pause between arm-failure retries in spi_xfer(). Arm failures are local
@@ -118,14 +118,17 @@ static void spi_xfer(const struct spi_buf_set *tx, const struct spi_buf_set *rx)
 	}
 }
 
-/* A frame has been received into *rx_frame. Hand it on and swap in a fresh
- * buffer. If the pool or the queue is full the frame is dropped and its buffer
- * reused, so the thread always owns a receive buffer and never blocks.
+/* A frame has been received into *rx_frame. Queue it by its PCP (prioq.c) and
+ * swap in a fresh buffer. If the pool is empty, the frame takes the place of
+ * the newest queued frame with a lower PCP and reuses that buffer; if there is
+ * none, the new frame is dropped and its buffer reused. Either way the thread
+ * always owns a receive buffer and never blocks.
  */
 static void handle_rx(struct bridge_frame **rx_frame, uint16_t eth_len, int64_t rx_uptime)
 {
 	struct bridge_frame *frame = *rx_frame;
 	struct bridge_frame *next;
+	uint8_t pcp;
 
 	/* rx_uptime was sampled right after spi_xfer() returned. */
 	frame->hdr.nrf_spi_rx_ns = dect_uptime_to_ns_since_pps(rx_uptime);
@@ -140,18 +143,25 @@ static void handle_rx(struct bridge_frame **rx_frame, uint16_t eth_len, int64_t 
 	atomic_inc(&sstats.rx_frames);
 	atomic_add(&sstats.rx_bytes, eth_len);
 
-	if (bridge_dect_tx_frame_alloc(&next, K_NO_WAIT) != 0)
+	pcp = bridge_frame_pcp(frame);
+
+	if (bridge_dect_tx_frame_alloc(&next, K_NO_WAIT) == 0)
 	{
-		atomic_inc(&sstats.nobuf);
-		return; /* keep the buffer, drop the frame */
-	}
-	if (k_msgq_put(&bridge_dect_tx_q, &frame, K_NO_WAIT) != 0)
-	{
-		atomic_inc(&sstats.qfull);
-		bridge_dect_tx_frame_free(next);
+		bridge_prioq_put(frame, pcp);
+		*rx_frame = next;
 		return;
 	}
-	*rx_frame = next;
+
+	/* Pool empty: every other buffer is queued (or being copied into a
+	 * DECT PDU right now).
+	 */
+	next = bridge_prioq_replace_lower(frame, pcp);
+	if (next == NULL)
+	{
+		atomic_inc(&sstats.nobuf);
+		return; /* nothing lower to evict: keep the buffer, drop the frame */
+	}
+	*rx_frame = next; /* evicted frame's buffer, counted in prioq.c */
 }
 
 static void spi_slave_thread(void)
@@ -346,10 +356,10 @@ void spi_bridge_log_stats(void)
 	uint32_t txb = (uint32_t)atomic_set(&sstats.tx_bytes, 0);
 
 	LOG_INF("  spi: rx %ld frm %u B/s | tx %ld frm %u B/s | "
-			"len_err %ld xfer_err %ld nobuf %ld qfull %ld hdr_mm %ld",
+			"len_err %ld xfer_err %ld nobuf %ld hdr_mm %ld",
 			atomic_get(&sstats.rx_frames), rxb,
 			atomic_get(&sstats.tx_frames), txb,
 			atomic_get(&sstats.len_err), atomic_get(&sstats.xfer_err),
-			atomic_get(&sstats.nobuf), atomic_get(&sstats.qfull),
+			atomic_get(&sstats.nobuf),
 			atomic_get(&sstats.hdr_len_mismatch));
 }

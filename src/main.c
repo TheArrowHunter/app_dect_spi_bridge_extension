@@ -7,10 +7,11 @@ LOG_MODULE_REGISTER(bridge, LOG_LEVEL_INF);
 
 #define CONFIG_ENABLE_LOGGING 1
 
-/* One pool and queue per direction, see bridge.h. */
+/* One pool and queue per direction, see bridge.h. The SPI RX -> DECT TX
+ * queue is the per-PCP priority queue in prioq.c.
+ */
 K_MEM_SLAB_DEFINE(bridge_frame_slab_dect_tx, sizeof(struct bridge_frame), FRAME_POOL_COUNT, 4);
 K_MEM_SLAB_DEFINE(bridge_frame_slab_spi_tx, sizeof(struct bridge_frame), FRAME_POOL_COUNT, 4);
-K_MSGQ_DEFINE(bridge_dect_tx_q, sizeof(struct bridge_frame *), FRAME_POOL_COUNT, 4);
 K_MSGQ_DEFINE(bridge_spi_tx_q, sizeof(struct bridge_frame *), FRAME_POOL_COUNT, 4);
 
 /* Stats reporter. Runs at the lowest application priority so the log
@@ -27,6 +28,7 @@ static void report_thread(void)
 		dect_log_stats();
 		LOG_INF("-----");
 		spi_bridge_log_stats();
+		bridge_prioq_log_stats();
 		#endif
 	}
 }

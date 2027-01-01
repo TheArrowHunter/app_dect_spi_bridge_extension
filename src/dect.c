@@ -615,17 +615,17 @@ static uint64_t cycle_base(uint32_t cycle)
 	return base;
 }
 
-/* Fill a staging PDU from the SPI->DECT queue, or build a keepalive if nothing
- * is waiting. Returns the number of payload bytes attached. The queued frame
- * is freed as soon as it has been copied, since the modem only reads the
- * staging PDU.
+/* Fill a staging PDU from the SPI->DECT priority queue (prioq.c: highest PCP
+ * first), or build a keepalive if nothing is waiting. Returns the number of
+ * payload bytes attached. The queued frame is freed as soon as it has been
+ * copied, since the modem only reads the staging PDU.
  */
 static uint16_t build_tx_pdu(struct dect_pdu *pdu, uint32_t cycle, uint64_t start)
 {
-	struct bridge_frame *frame = NULL;
+	struct bridge_frame *frame = bridge_prioq_get();
 	uint16_t eth_len = 0;
 
-	if (k_msgq_get(&bridge_dect_tx_q, &frame, K_NO_WAIT) == 0)
+	if (frame != NULL)
 	{
 		uint16_t len = frame->hdr.t_rx.eth_payload_len;
 

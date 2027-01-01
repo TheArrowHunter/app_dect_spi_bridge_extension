@@ -8,7 +8,7 @@
  *
  * Data flow, one direction (both boards run both):
  *
- *   Teensy A --SPI--> spi.c --bridge_dect_tx_q--> dect.c --air-->
+ *   Teensy A --SPI--> spi.c --prioq.c (one FIFO per PCP)--> dect.c --air-->
  *   --air--> dect.c --bridge_spi_tx_q--> spi.c --SPI--> Teensy B
  */
 
@@ -67,9 +67,8 @@ BUILD_ASSERT(sizeof(struct bridge_frame) % 4 == 0,
  * frames stuck in one queue (e.g. bridge_spi_tx_q behind a slow Teensy) can
  * never starve the other direction's allocations.
  */
-extern struct k_mem_slab bridge_frame_slab_dect_tx; /* feeds bridge_dect_tx_q */
+extern struct k_mem_slab bridge_frame_slab_dect_tx; /* feeds the prioq.c queues */
 extern struct k_mem_slab bridge_frame_slab_spi_tx;	/* feeds bridge_spi_tx_q */
-extern struct k_msgq bridge_dect_tx_q;				/* SPI RX  -> DECT TX */
 extern struct k_msgq bridge_spi_tx_q;				/* DECT RX -> SPI TX */
 
 static inline int bridge_dect_tx_frame_alloc(struct bridge_frame **frame, k_timeout_t timeout)
@@ -91,6 +90,32 @@ static inline void bridge_spi_tx_frame_free(struct bridge_frame *frame)
 {
 	k_mem_slab_free(&bridge_frame_slab_spi_tx, (void *)frame);
 }
+
+/* VLAN priority (PCP) of a queued frame, read from its 802.1Q tag. Untagged
+ * frames count as PCP 0.
+ */
+#define BRIDGE_NUM_PCP 8
+
+static inline uint8_t bridge_frame_pcp(const struct bridge_frame *frame)
+{
+	if (frame->hdr.t_rx.eth_payload_len >= 16 &&
+		frame->eth[12] == 0x81 && frame->eth[13] == 0x00)
+	{
+		return frame->eth[14] >> 5;
+	}
+	return 0;
+}
+
+/* prioq.c: SPI RX -> DECT TX queue, one FIFO per PCP, strict priority. */
+void bridge_prioq_put(struct bridge_frame *frame, uint8_t pcp);
+/* Pool exhausted: queue `frame` in place of the newest frame of the lowest
+ * PCP below `pcp`, and return that evicted frame's buffer for reuse. Returns
+ * NULL, and queues nothing, if no lower-priority frame is waiting.
+ */
+struct bridge_frame *bridge_prioq_replace_lower(struct bridge_frame *frame, uint8_t pcp);
+/* Oldest frame of the highest non-empty PCP, or NULL. */
+struct bridge_frame *bridge_prioq_get(void);
+void bridge_prioq_log_stats(void);
 
 /* spi.c */
 int spi_bridge_init(void);

@@ -8,8 +8,9 @@ This nRF Connect SDK project is the DECT NR+ radio node of a bidirectional Ether
 
 * **SPI:** The nRF is the SPI slave and raises **REQ** when it has a frame for the Teensy. Each transfer is a length exchange followed by a data exchange, each gated by **RDY**. The frame format is in [src/protocol.h](src/protocol.h).
 * **Payload:** One Ethernet frame is sent per burst, so the payload is limited to the transport block minus the 34-byte header (`APP_BYTES`): 373 bytes at `CONFIG_MCS=4` and 5 subslots. The Teensy's `NRF_BURST_ETH_LIMIT` must match this value. Larger frames are dropped and counted as `oversize`.
+* **Priorities:** Frames from the Teensy wait for their DECT burst in one queue per VLAN priority (PCP, read from the frame's 802.1Q tag, untagged = 0), see [src/prioq.c](src/prioq.c). Each burst takes the oldest frame of the highest non-empty PCP (strict priority). When the frame pool (16 frames) is full, a new frame replaces the newest queued frame of the lowest lower PCP (`evic`); if there is none, the new frame is dropped (`nobuf`). Frames from the air towards the Teensy stay in one FIFO, since SPI is faster than DECT.
 * **Time base:** The master outputs a 1 PPS reference on COEX1. All nRF timestamps are nanoseconds since the PPS edge.
-* **Diagnostics:** A statistics block is logged every 5 s on the VCOM UART.
+* **Diagnostics:** A statistics block is logged every 5 s on the VCOM UART. The `prio` lines show, per PCP 0..7, the frames queued (`in`), the frames evicted (`evic`), the current queue depth (`now`) and the highest total depth since boot (`depth max`).
 
 ### TDMA schedule
 
@@ -88,4 +89,4 @@ Flash with `west flash -d build_m` or `-d build_s`, or from the extension. Power
 4. Check the statistics block of each board:
    * `submit_err` and `last_err` stay at zero.
    * On the slave, `outliers` does not grow and `coast` stays low.
-   * `oversize`, `len_bad`, `nobuf`, `qfull`, `len_err`, `xfer_err` and `hdr_mm` do not grow.
+   * `oversize`, `len_bad`, `nobuf`, `qfull`, `len_err`, `xfer_err` and `hdr_mm` do not grow. Under overload (more than one frame per cycle), `nobuf` and the `prio evic` counters grow by design.
